@@ -6,7 +6,7 @@ declare(strict_types=1);
  * Plugin Name: WooCommerce 付款链接生成器
  * Plugin URI: https://github.com/wuyou2001/wc-payment-link-generator
  * Description: 在 WooCommerce 后台生成自定义金额付款链接，支持自定义结账货币、设置有效期限、变体产品自动补齐属性、可自主选择保留页面内容（产品信息、账单地址、页首页脚、隐私政策），支持跳过订单验证与纯净结账模式，完美兼容移动端与所有主题，支持 GitHub Releases 一键自动升级更新。
- * Version: 2.1.0
+ * Version: 2.1.1
  * Author: Wwnine
  * Author URI: https://github.com/wuyou2001
  * Text Domain: wc-payment-link-generator
@@ -19,6 +19,44 @@ if (!defined('ABSPATH')) {
 if (is_admin()) {
     require_once __DIR__ . '/includes/class-github-updater.php';
     new WP_GitHub_Plugin_Updater(__FILE__, '', 'wuyou2001/' . basename(__DIR__));
+}
+
+add_action('before_woocommerce_init', static function (): void {
+    if (class_exists(\Automattic\WooCommerce\Utilities\FeaturesUtil::class)) {
+        \Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility('custom_order_tables', __FILE__, true);
+    }
+});
+
+/**
+ * 标记当前响应禁止页面级静态缓存（防止 LiteSpeed / CDN 缓存短链接或结账状态）。
+ */
+function wplpg_disable_page_cache(bool $send_headers = false): void
+{
+    if (!defined('DONOTCACHEPAGE')) {
+        define('DONOTCACHEPAGE', true);
+    }
+
+    if ($send_headers && !headers_sent() && function_exists('nocache_headers')) {
+        nocache_headers();
+    }
+}
+
+/**
+ * 清理当前会话中的付款链接状态。
+ */
+function wplpg_clear_session_state(): void
+{
+    wplpg_unset_session('custom_payment_amount');
+    wplpg_unset_session('custom_payment_product');
+    wplpg_unset_session('wplpg_payment_link');
+    wplpg_unset_session('wplpg_token');
+    wplpg_unset_session('wplpg_currency');
+    wplpg_unset_session('wplpg_skip_validation');
+    wplpg_unset_session('wplpg_hide_details');
+    wplpg_unset_session('wplpg_retain_products');
+    wplpg_unset_session('wplpg_retain_billing');
+    wplpg_unset_session('wplpg_retain_header_footer');
+    wplpg_unset_session('wplpg_retain_policy');
 }
 
 /**
@@ -131,6 +169,11 @@ function wplpg_normalize_currency(string $currency): string
 function wplpg_is_checkout_currency_context(): bool
 {
     if ((defined('WP_CLI') && WP_CLI) || (defined('DOING_CRON') && DOING_CRON)) {
+        return false;
+    }
+
+    // 防止在 WooCommerce 核心尚未完成 init 引导（例如 WC()->countries 尚未就绪）时提前干预
+    if (!did_action('before_woocommerce_init') || !function_exists('WC') || !WC() || !(WC()->countries instanceof WC_Countries)) {
         return false;
     }
 
@@ -431,8 +474,63 @@ function wplpg_create_short_link(
     $transient_ttl = $expire_seconds > 0 ? min($expire_seconds, 2592000) : 0;
     set_transient('wplpg_short_' . $token, $link_payload, $transient_ttl);
 
+    // 3. 概率触发轻量过期短链接垃圾回收（单次最多清理 20 条，避免 wp_options 长期膨胀）
+    if (wp_rand(1, 10) === 1) {
+        wplpg_cleanup_expired_links(20);
+    }
+
     return trailingslashit(home_url()) .
         $slug . '-' . $token . '/';
+}
+
+/**
+ * 轻量清理已过期的短链接持久化记录（带上限，防慢查询）。
+ */
+function wplpg_cleanup_expired_links(int $limit = 20): int
+{
+    global $wpdb;
+    if (!isset($wpdb) || !is_object($wpdb) || !method_exists($wpdb, 'prepare')) {
+        return 0;
+    }
+
+    $limit = max(1, min($limit, 100));
+    $like = $wpdb->esc_like('wplpg_link_') . '%';
+    $option_names = $wpdb->get_col(
+        $wpdb->prepare(
+            "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s LIMIT %d",
+            $like,
+            $limit * 3
+        )
+    );
+
+    if (!is_array($option_names) || empty($option_names)) {
+        return 0;
+    }
+
+    $now = time();
+    $deleted = 0;
+
+    foreach ($option_names as $option_name) {
+        if ($deleted >= $limit) {
+            break;
+        }
+        $option_name = (string) $option_name;
+        $payload = get_option($option_name);
+        if (!is_array($payload)) {
+            continue;
+        }
+        $expire_at = absint($payload['expire_at'] ?? 0);
+        if ($expire_at > 0 && $now > $expire_at) {
+            $token = str_replace('wplpg_link_', '', $option_name);
+            delete_option($option_name);
+            if ($token !== '') {
+                delete_transient('wplpg_short_' . $token);
+            }
+            $deleted++;
+        }
+    }
+
+    return $deleted;
 }
 
 /**
@@ -676,7 +774,7 @@ function wplpg_populate_cart_from_token($token)
         return new WP_Error('expired', __('该付款链接已超过设定的有效时间，已严格失效并关闭，禁止付款。', 'woocommerce'));
     }
 
-    if (!function_exists('WC')) {
+    if (!function_exists('WC') || !did_action('woocommerce_init')) {
         return false;
     }
 
@@ -807,6 +905,7 @@ function wplpg_populate_cart_from_token($token)
 function wplpg_check_query_token(): void
 {
     if (isset($_GET['wplpg_token'])) {
+        wplpg_disable_page_cache(true);
         $token = sanitize_key((string) wp_unslash($_GET['wplpg_token']));
         $res = wplpg_populate_cart_from_token($token);
         if (is_wp_error($res)) {
@@ -845,6 +944,7 @@ function wplpg_handle_short_link(): void
         return;
     }
 
+    wplpg_disable_page_cache(true);
     $token = strtolower($matches[2]);
     $result = wplpg_populate_cart_from_token($token);
 
@@ -864,10 +964,15 @@ function wplpg_handle_short_link(): void
 add_action('template_redirect', 'wplpg_handle_short_link', 1);
 
 /**
- * 移除 WooCommerce 默认的隐私政策输出动作
+ * 移除 WooCommerce 默认的隐私政策输出动作，并在付款链接结账时禁用页面缓存
  */
-add_action('wp', function () {
-    if (wplpg_is_pure_checkout() && !wplpg_is_retain_policy()) {
+add_action('wp', function (): void {
+    $is_pure = wplpg_is_pure_checkout();
+    if ($is_pure || wplpg_get_active_currency() !== '') {
+        wplpg_disable_page_cache(true);
+    }
+
+    if ($is_pure && !wplpg_is_retain_policy()) {
         remove_action('woocommerce_checkout_terms_and_conditions', 'wc_checkout_privacy_policy_text', 20);
         remove_action('woocommerce_checkout_terms_and_conditions', 'wc_terms_and_conditions_page_content', 30);
     }
@@ -974,7 +1079,7 @@ function wplpg_render_pure_checkout_assets(): void
         <?php endif; ?>
 
         <?php if (!$retain_billing): ?>
-        /* 4. 隐藏所有地址表单、账户选项、额外备注、登录与优惠券提示 */
+        /* 4. 隐藏所有地址表单、账户选项、额外备注、登录与优惠券提示（兼容经典结账与区块结账） */
         #customer_details,
         .col2-set,
         .woocommerce-billing-fields,
@@ -984,7 +1089,17 @@ function wplpg_render_pure_checkout_assets(): void
         .woocommerce-form-coupon-toggle,
         .woocommerce-form-login-toggle,
         .woodmart-checkout-steps,
-        .checkout-steps-wrapper {
+        .checkout-steps-wrapper,
+        .wc-block-checkout__billing-fields,
+        .wc-block-checkout__shipping-fields,
+        .wc-block-checkout__contact-fields,
+        .wc-block-checkout__order-notes,
+        .wc-block-checkout__create-account,
+        .wp-block-woocommerce-checkout-contact-information-block,
+        .wp-block-woocommerce-checkout-shipping-address-block,
+        .wp-block-woocommerce-checkout-billing-address-block,
+        .wp-block-woocommerce-checkout-shipping-methods-block,
+        .wp-block-woocommerce-checkout-order-note-block {
             display: none !important;
             visibility: hidden !important;
             height: 0 !important;
@@ -1000,7 +1115,11 @@ function wplpg_render_pure_checkout_assets(): void
         .woocommerce-form-coupon-toggle,
         .woocommerce-form-login-toggle,
         .woodmart-checkout-steps,
-        .checkout-steps-wrapper {
+        .checkout-steps-wrapper,
+        .wc-block-checkout__shipping-fields,
+        .wc-block-checkout__order-notes,
+        .wp-block-woocommerce-checkout-shipping-address-block,
+        .wp-block-woocommerce-checkout-shipping-methods-block {
             display: none !important;
         }
         .col2-set .col-1 {
@@ -1021,7 +1140,9 @@ function wplpg_render_pure_checkout_assets(): void
         .woocommerce-checkout-review-order-table,
         .woocommerce-table--order-details,
         .checkout-order-review-table,
-        table.shop_table {
+        form.woocommerce-checkout table.shop_table,
+        .wp-block-woocommerce-checkout-order-summary-block .wc-block-components-order-summary,
+        .wc-block-components-order-summary {
             display: none !important;
         }
         <?php else: ?>
@@ -1056,8 +1177,20 @@ function wplpg_render_pure_checkout_assets(): void
             min-height: 100vh !important;
             display: flex !important;
             flex-direction: column !important;
-            justify-content: center !important;
+            justify-content: <?php echo ($retain_hf || $retain_billing) ? 'flex-start' : 'center'; ?> !important;
             align-items: center !important;
+        }
+
+        .wp-block-woocommerce-checkout,
+        .wc-block-checkout {
+            width: 100% !important;
+            max-width: <?php echo $retain_billing ? '1000px' : '520px'; ?> !important;
+            margin: 0 auto !important;
+        }
+
+        .wc-block-checkout .wc-block-checkout__sidebar {
+            width: 100% !important;
+            flex: 1 1 100% !important;
         }
 
         .website-wrapper,
@@ -1306,13 +1439,26 @@ function wplpg_render_pure_checkout_assets(): void
             } else {
                 enforcePureCheckout();
             }
-            // 兜底 AJAX 刷新结账区域
+            // 兜底 AJAX 刷新结账区域与动态节点更新（MutationObserver + rAF 替代轮询）
             if (window.jQuery) {
                 jQuery(document).ready(function($) {
                     $(document.body).on('updated_checkout', enforcePureCheckout);
                 });
             }
-            setInterval(enforcePureCheckout, 250);
+            if (typeof MutationObserver === 'function' && document.body) {
+                var rafPending = false;
+                var observer = new MutationObserver(function() {
+                    if (rafPending) {
+                        return;
+                    }
+                    rafPending = true;
+                    window.requestAnimationFrame(function() {
+                        rafPending = false;
+                        enforcePureCheckout();
+                    });
+                });
+                observer.observe(document.body, { childList: true, subtree: true });
+            }
         })();
     </script>
     <?php
@@ -1515,7 +1661,7 @@ function wplpg_detect_customer_geo(): array
     }
 
     // 3. 店铺基础国家兜底
-    if (function_exists('WC') && WC() && isset(WC()->countries)) {
+    if (function_exists('WC') && WC() && WC()->countries instanceof WC_Countries) {
         $base_country = (string) WC()->countries->get_base_country();
         if ($base_country !== '') {
             return [
@@ -1737,7 +1883,7 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
     if (function_exists('wc_get_user_agent') && method_exists($order, 'set_customer_user_agent')) {
         $order->set_customer_user_agent(wc_get_user_agent());
     }
-}, 20, 2);
+}, 10, 2);
 
 /**
  * 获取随机可购买变体。
@@ -1924,9 +2070,12 @@ function wplpg_ajax_create_short_link(): void
     $currency_label = $currency !== ''
         ? $currency
         : ('跟随店铺默认 (' . $store_currency . ')');
+    $formatted_amount = wc_format_decimal((string) $amount, wplpg_get_currency_decimals($currency));
 
     wp_send_json_success([
         'link'                 => $link,
+        'product_name'         => wp_strip_all_tags($product->get_name()),
+        'formatted_amount'     => $formatted_amount,
         'expire_text'          => $expire_text,
         'expire_secs'          => $expire_seconds,
         'currency'             => $currency,
@@ -2182,11 +2331,7 @@ add_action('woocommerce_before_calculate_totals', function ($cart): void {
 
     if ($has_expired) {
         $cart->empty_cart();
-        wplpg_unset_session('custom_payment_amount');
-        wplpg_unset_session('custom_payment_product');
-        wplpg_unset_session('wplpg_payment_link');
-        wplpg_unset_session('wplpg_token');
-        wplpg_unset_session('wplpg_currency');
+        wplpg_clear_session_state();
         if (function_exists('wc_add_notice')) {
             wc_add_notice(__('该付款链接已超过设定的有效时间，已严格失效并关闭，禁止支付。', 'woocommerce'), 'error');
         }
@@ -2197,6 +2342,27 @@ add_action('woocommerce_before_calculate_totals', function ($cart): void {
         wplpg_apply_custom_price($cart_item);
     }
 }, PHP_INT_MAX);
+
+/**
+ * 正常购物加购非付款链接商品时，清理遗留的付款链接会话状态（若购物车中无付款链接商品）。
+ */
+add_action('woocommerce_add_to_cart', function ($cart_item_key, $product_id, $quantity, $variation_id, $variation, $cart_item_data): void {
+    if (!empty($cart_item_data['wplpg_payment_link'])) {
+        return;
+    }
+
+    if (!function_exists('WC') || !WC() || !WC()->cart) {
+        return;
+    }
+
+    foreach (WC()->cart->get_cart() as $item) {
+        if (!empty($item['wplpg_payment_link'])) {
+            return;
+        }
+    }
+
+    wplpg_clear_session_state();
+}, 20, 6);
 
 /**
  * 旧版付款链接清空原购物车。
@@ -2225,17 +2391,7 @@ add_filter(
 );
 
 add_action('woocommerce_cart_emptied', function (): void {
-    wplpg_unset_session('custom_payment_amount');
-    wplpg_unset_session('custom_payment_product');
-    wplpg_unset_session('wplpg_payment_link');
-    wplpg_unset_session('wplpg_token');
-    wplpg_unset_session('wplpg_currency');
-    wplpg_unset_session('wplpg_skip_validation');
-    wplpg_unset_session('wplpg_hide_details');
-    wplpg_unset_session('wplpg_retain_products');
-    wplpg_unset_session('wplpg_retain_billing');
-    wplpg_unset_session('wplpg_retain_header_footer');
-    wplpg_unset_session('wplpg_retain_policy');
+    wplpg_clear_session_state();
 });
 
 /**
@@ -2308,21 +2464,25 @@ function generate_payment_link_page(): void
     $store_currency = function_exists('get_woocommerce_currency') ? (string) get_woocommerce_currency() : 'USD';
     $all_currencies = wplpg_get_supported_currencies();
     $popular_currency_codes = ['USD', 'EUR', 'GBP', 'AUD', 'CAD', 'JPY', 'HKD', 'SGD', 'CNY', 'TWD'];
-    $random_products = [];
+    $random_products = get_transient('wplpg_admin_product_pool');
+    if (!is_array($random_products)) {
+        $random_products = [];
+        $products = wc_get_products([
+            'status'  => 'publish',
+            'limit'   => 100,
+            'orderby' => 'date',
+            'order'   => 'DESC',
+        ]);
 
-    $products = wc_get_products([
-        'status'  => 'publish',
-        'limit'   => 100,
-        'orderby' => 'rand',
-    ]);
-
-    foreach ($products as $product) {
-        if ($product->is_purchasable()) {
-            $random_products[] = [
-                'id'    => $product->get_id(),
-                'title' => wp_strip_all_tags($product->get_name()),
-            ];
+        foreach ($products as $product) {
+            if ($product->is_purchasable()) {
+                $random_products[] = [
+                    'id'    => $product->get_id(),
+                    'title' => wp_strip_all_tags($product->get_name()),
+                ];
+            }
         }
+        set_transient('wplpg_admin_product_pool', $random_products, 5 * MINUTE_IN_SECONDS);
     }
 
     $ajax_url = admin_url('admin-ajax.php');
@@ -2878,6 +3038,8 @@ function generate_payment_link_page(): void
                         }
 
                         const link = response.data.link;
+                        const productName = response.data.product_name || '';
+                        const formattedAmount = response.data.formatted_amount || amount;
                         const expireText = response.data.expire_text || '';
                         const currencyLabel = response.data.currency_label || '';
                         const isHide = response.data.hide_details === 1;
@@ -2904,6 +3066,13 @@ function generate_payment_link_page(): void
                         metaDiv.style.marginTop = '8px';
                         metaDiv.style.fontSize = '13px';
                         metaDiv.style.color = '#50575e';
+
+                        if (productName) {
+                            const productP = document.createElement('p');
+                            productP.style.margin = '4px 0';
+                            productP.innerHTML = '<strong>关联商品：</strong>' + escapeHtml(productName) + '（实付：<strong>' + escapeHtml(formattedAmount) + '</strong>）';
+                            metaDiv.appendChild(productP);
+                        }
 
                         if (currencyLabel) {
                             const currencyP = document.createElement('p');

@@ -1,15 +1,15 @@
 {
-  "version": "2.1.0",
-  "tag_name": "v2.1.0",
-  "name": "Release v2.1.0",
-  "body": "新增自定义结账货币功能，修复纯净结账与跳过验证开关逻辑，接入标准 GitHub 更新器",
-  "published_at": "2026-12-31T10:37:56Z",
-  "download_url": "https://github.com/wuyou2001/wc-payment-link-generator/releases/download/v2.1.0/wc-payment-link-generator.zip",
-  "zipball_url": "https://raw.githubusercontent.com/wuyou2001/wc-payment-link-generator/v2.1.0/wc-payment-link-generator.zip",
+  "version": "2.1.1",
+  "tag_name": "v2.1.1",
+  "name": "Release v2.1.1",
+  "body": "声明HPOS兼容，增加生命周期护栏与防缓存机制，优化纯净结账性能与过期短链接自动清理",
+  "published_at": "2026-12-31T10:52:57Z",
+  "download_url": "https://github.com/wuyou2001/wc-payment-link-generator/releases/download/v2.1.1/wc-payment-link-generator.zip",
+  "zipball_url": "https://raw.githubusercontent.com/wuyou2001/wc-payment-link-generator/v2.1.1/wc-payment-link-generator.zip",
   "assets": [
     {
       "name": "wc-payment-link-generator.zip",
-      "browser_download_url": "https://github.com/wuyou2001/wc-payment-link-generator/releases/download/v2.1.0/wc-payment-link-generator.zip"
+      "browser_download_url": "https://github.com/wuyou2001/wc-payment-link-generator/releases/download/v2.1.1/wc-payment-link-generator.zip"
     }
   ]
 }
