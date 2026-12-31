@@ -1,20 +1,30 @@
 <?php
 
+declare(strict_types=1);
+
 /**
  * Plugin Name: WooCommerce 付款链接生成器
- * Description: 在 WooCommerce 后台生成自定义金额付款链接，支持设置有效期限、变体产品自动补齐属性、可自主选择保留页面内容（产品信息、账单地址、页首页脚、隐私政策），支持跳过订单验证与纯净结账模式，完美兼容移动端与所有主题，支持 GitHub Releases 一键自动升级更新。
- * Version: 2.0.9
+ * Plugin URI: https://github.com/wuyou2001/wc-payment-link-generator
+ * Description: 在 WooCommerce 后台生成自定义金额付款链接，支持自定义结账货币、设置有效期限、变体产品自动补齐属性、可自主选择保留页面内容（产品信息、账单地址、页首页脚、隐私政策），支持跳过订单验证与纯净结账模式，完美兼容移动端与所有主题，支持 GitHub Releases 一键自动升级更新。
+ * Version: 2.1.0
  * Author: Wwnine
+ * Author URI: https://github.com/wuyou2001
+ * Text Domain: wc-payment-link-generator
  */
 
 if (!defined('ABSPATH')) {
     exit;
 }
 
+if (is_admin()) {
+    require_once __DIR__ . '/includes/class-github-updater.php';
+    new WP_GitHub_Plugin_Updater(__FILE__, '', 'wuyou2001/' . basename(__DIR__));
+}
+
 /**
  * 判断旧版付款链接。
  */
-function wplpg_is_payment_link_request()
+function wplpg_is_payment_link_request(): bool
 {
     return isset($_GET['add-to-cart'], $_GET['amount'])
         && absint($_GET['add-to-cart']) > 0
@@ -24,34 +34,174 @@ function wplpg_is_payment_link_request()
 
 /**
  * WooCommerce Session。
+ *
+ * @param mixed $value
  */
-function wplpg_set_session($key, $value)
+function wplpg_set_session(string $key, $value): void
 {
-    if (function_exists('WC') && WC()->session) {
+    if (function_exists('WC') && WC() && WC()->session) {
         WC()->session->set($key, $value);
     }
 }
 
-function wplpg_unset_session($key)
+function wplpg_unset_session(string $key): void
 {
-    if (function_exists('WC') && WC()->session) {
+    if (function_exists('WC') && WC() && WC()->session) {
         WC()->session->__unset($key);
     }
 }
 
 /**
+ * 获取零小数货币代码列表。
+ *
+ * @return array<int, string>
+ */
+function wplpg_get_zero_decimal_currencies(): array
+{
+    return ['BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'];
+}
+
+/**
+ * 判断是否为零小数货币。
+ */
+function wplpg_is_zero_decimal_currency(string $currency): bool
+{
+    return in_array(strtoupper(trim($currency)), wplpg_get_zero_decimal_currencies(), true);
+}
+
+/**
+ * 获取目标货币对应的小数位数。
+ */
+function wplpg_get_currency_decimals(string $currency = ''): int
+{
+    $currency = strtoupper(trim($currency));
+    if ($currency === '') {
+        return function_exists('wc_get_price_decimals') ? absint(wc_get_price_decimals()) : 2;
+    }
+
+    if (wplpg_is_zero_decimal_currency($currency)) {
+        return 0;
+    }
+
+    if (in_array($currency, ['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND'], true)) {
+        return 3;
+    }
+
+    return 2;
+}
+
+/**
+ * 获取 WooCommerce 支持的全部 ISO 4217 货币映射表。
+ *
+ * @return array<string, string>
+ */
+function wplpg_get_supported_currencies(): array
+{
+    if (function_exists('get_woocommerce_currencies')) {
+        $currencies = get_woocommerce_currencies();
+        if (is_array($currencies)) {
+            return $currencies;
+        }
+    }
+
+    return [];
+}
+
+/**
+ * 校验并标准化 3 位货币代码（空字符串表示跟随店铺默认货币）。
+ */
+function wplpg_normalize_currency(string $currency): string
+{
+    $currency = strtoupper(trim($currency));
+    if ($currency === '' || !preg_match('/^[A-Z]{3}$/', $currency)) {
+        return '';
+    }
+
+    $supported = wplpg_get_supported_currencies();
+    if (!empty($supported) && !isset($supported[$currency])) {
+        return '';
+    }
+
+    return $currency;
+}
+
+/**
+ * 判断当前请求是否处于允许覆盖结账货币的前台上下文（严禁污染后台、定时任务或回调）。
+ */
+function wplpg_is_checkout_currency_context(): bool
+{
+    if ((defined('WP_CLI') && WP_CLI) || (defined('DOING_CRON') && DOING_CRON)) {
+        return false;
+    }
+
+    if (is_admin() && !wp_doing_ajax()) {
+        return false;
+    }
+
+    if (wp_doing_ajax()) {
+        $action = isset($_REQUEST['action']) ? sanitize_key((string) wp_unslash($_REQUEST['action'])) : '';
+        if ($action !== '' && strpos($action, 'wplpg_') === 0) {
+            return false;
+        }
+
+        $admin_only_actions = [
+            'heartbeat',
+            'autosave',
+            'inline-save',
+            'query-attachments',
+            'woocommerce_load_variations',
+            'woocommerce_save_variations',
+            'woocommerce_add_attribute',
+            'woocommerce_json_search_products',
+        ];
+        if (in_array($action, $admin_only_actions, true)) {
+            return false;
+        }
+
+        $wc_ajax = isset($_GET['wc-ajax']) ? sanitize_key((string) wp_unslash($_GET['wc-ajax'])) : '';
+        if ($wc_ajax !== '' && !in_array($wc_ajax, ['update_order_review', 'checkout', 'get_refreshed_fragments', 'apply_coupon', 'remove_coupon', 'add_to_cart'], true)) {
+            return false;
+        }
+    }
+
+    $request_uri = isset($_SERVER['REQUEST_URI']) ? (string) wp_unslash($_SERVER['REQUEST_URI']) : '';
+    if (isset($_GET['wc-api']) || ($request_uri !== '' && strpos($request_uri, '/wc-api/') !== false)) {
+        return false;
+    }
+
+    if (isset($_GET['pay_for_order'])) {
+        return false;
+    }
+
+    global $wp;
+    if (isset($wp) && is_object($wp) && isset($wp->query_vars) && is_array($wp->query_vars)) {
+        if (isset($wp->query_vars['order-pay']) || isset($wp->query_vars['order-received'])) {
+            return false;
+        }
+    }
+
+    if (defined('REST_REQUEST') && REST_REQUEST) {
+        if ($request_uri === '' || strpos($request_uri, '/wc/store/') === false) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
  * 获取实际 Checkout 页面 Slug。
  */
-function wplpg_get_checkout_slug()
+function wplpg_get_checkout_slug(): string
 {
     $page_id = function_exists('wc_get_page_id')
         ? wc_get_page_id('checkout')
         : 0;
 
     if ($page_id > 0) {
-        $slug = sanitize_title(get_post_field('post_name', $page_id));
+        $slug = sanitize_title((string) get_post_field('post_name', $page_id));
 
-        if ($slug) {
+        if ($slug !== '') {
             return $slug;
         }
     }
@@ -62,7 +212,7 @@ function wplpg_get_checkout_slug()
 /**
  * 格式化有效时长。
  */
-function wplpg_format_duration($seconds)
+function wplpg_format_duration(int $seconds): string
 {
     $seconds = absint($seconds);
 
@@ -82,13 +232,13 @@ function wplpg_format_duration($seconds)
         return ($seconds / MINUTE_IN_SECONDS) . ' 分钟';
     }
 
-    return ceil($seconds / HOUR_IN_SECONDS) . ' 小时';
+    return ((int) ceil($seconds / HOUR_IN_SECONDS)) . ' 小时';
 }
 
 /**
  * 生成 Token。
  */
-function wplpg_generate_token()
+function wplpg_generate_token(): string
 {
     try {
         return bin2hex(random_bytes(12));
@@ -146,7 +296,7 @@ function wplpg_resolve_variation_and_attributes($product_id, $variation_id = 0, 
             }
             // 兜底：若所有变体库存均为0，选择第一个子变体
             if (!$variation) {
-                $first_id = $children[0];
+                $first_id = (int) $children[0];
                 $candidate = wc_get_product($first_id);
                 if ($candidate && (int) $candidate->get_parent_id() === $product_id) {
                     $variation = $candidate;
@@ -186,7 +336,7 @@ function wplpg_resolve_variation_and_attributes($product_id, $variation_id = 0, 
                 $merged[$attr_key] = $default_attributes[$clean_name];
             } elseif (is_object($attr_obj) && method_exists($attr_obj, 'is_taxonomy') && $attr_obj->is_taxonomy()) {
                 // 2. 属于分类法属性时取第一个 term 的 slug
-                $terms = wc_get_product_terms($product_id, $attr_name, ['fields' => 'slugs']);
+                $terms = wc_get_product_terms($product_id, (string) $attr_name, ['fields' => 'slugs']);
                 if (!empty($terms) && !is_wp_error($terms)) {
                     $merged[$attr_key] = (string) $terms[0];
                 }
@@ -209,30 +359,37 @@ function wplpg_resolve_variation_and_attributes($product_id, $variation_id = 0, 
 /**
  * 创建短链接。
  *
- * @param int   $product_id       商品 ID
- * @param float $amount           支付金额
- * @param int   $variation_id     变体 ID
- * @param array $attributes       变体属性
- * @param int   $expire_seconds   有效期秒数，0 为永久有效
- * @param int   $skip_validation  是否跳过订单验证（1 为跳过，0 为正常验证）
- * @param int   $hide_details    是否隐藏订单地址与详情仅显示结账模块（1 为隐藏，0 为显示）
+ * @param int    $product_id           商品 ID
+ * @param float  $amount               支付金额
+ * @param int    $variation_id         变体 ID
+ * @param array  $attributes           变体属性
+ * @param int    $expire_seconds       有效期秒数，0 为永久有效
+ * @param int    $skip_validation      是否跳过订单验证（1 为跳过，0 为正常验证）
+ * @param int    $hide_details         是否隐藏订单地址与详情仅显示结账模块（1 为隐藏，0 为显示）
+ * @param int    $retain_products      是否保留产品明细
+ * @param int    $retain_billing       是否保留账单地址
+ * @param int    $retain_header_footer 是否保留页首页脚
+ * @param int    $retain_policy        是否保留隐私政策
+ * @param string $currency             自定义结账货币代码（空字符串表示跟随店铺默认货币）
  * @return string 短链接地址
  */
 function wplpg_create_short_link(
-    $product_id,
-    $amount,
-    $variation_id = 0,
-    $attributes = [],
-    $expire_seconds = 86400,
-    $skip_validation = 1,
-    $hide_details = 1,
-    $retain_products = 0,
-    $retain_billing = 0,
-    $retain_header_footer = 0,
-    $retain_policy = 0
-) {
+    int $product_id,
+    float $amount,
+    int $variation_id = 0,
+    array $attributes = [],
+    int $expire_seconds = 86400,
+    int $skip_validation = 1,
+    int $hide_details = 1,
+    int $retain_products = 0,
+    int $retain_billing = 0,
+    int $retain_header_footer = 0,
+    int $retain_policy = 0,
+    string $currency = ''
+): string {
     $product_id = absint($product_id);
     $product = wc_get_product($product_id);
+    $currency = wplpg_normalize_currency($currency);
 
     if ($product && $product->is_type('variable')) {
         $resolved = wplpg_resolve_variation_and_attributes($product_id, $variation_id, $attributes);
@@ -248,12 +405,14 @@ function wplpg_create_short_link(
     $expire_seconds = (int) $expire_seconds;
     $now = time();
     $expire_at = $expire_seconds > 0 ? ($now + $expire_seconds) : 0;
+    $formatted_amount = wc_format_decimal((string) $amount, wplpg_get_currency_decimals($currency));
     $link_payload = [
         'slug'                 => $slug,
         'product_id'           => $product_id,
-        'amount'               => wc_format_decimal($amount),
+        'amount'               => $formatted_amount,
+        'currency'             => $currency,
         'variation_id'         => absint($variation_id),
-        'attributes'           => is_array($attributes) ? $attributes : [],
+        'attributes'           => $attributes,
         'created_at'           => $now,
         'expire_at'            => $expire_at,
         'expire_secs'          => $expire_seconds,
@@ -277,109 +436,140 @@ function wplpg_create_short_link(
 }
 
 /**
- * 判断当前是否处于付款链接的纯支付结账模式（通用全主题）。
+ * 解析当前付款链接的开关配置（统一读取 URL Token、购物车项与 Session）。
  */
-function wplpg_is_pure_checkout()
+function wplpg_get_active_link_flag(string $field, int $legacy_default = 0): int
 {
     if (isset($_GET['wplpg_token'])) {
-        return true;
+        $token = sanitize_key((string) wp_unslash($_GET['wplpg_token']));
+        $data = wplpg_get_link_data($token);
+        if (is_array($data)) {
+            if (array_key_exists($field, $data)) {
+                return !empty($data[$field]) ? 1 : 0;
+            }
+            return in_array($field, ['hide_details', 'skip_validation'], true) ? 1 : 0;
+        }
     }
 
-    if (function_exists('WC')) {
-        if (WC()->session && (WC()->session->get('wplpg_payment_link') || WC()->session->get('wplpg_hide_details') || WC()->session->get('wplpg_skip_validation') || WC()->session->get('custom_payment_amount'))) {
-            return true;
-        }
+    if (wplpg_is_payment_link_request()) {
+        return $legacy_default;
+    }
 
-        if (WC()->cart) {
-            foreach (WC()->cart->get_cart() as $cart_item) {
-                if (!empty($cart_item['wplpg_payment_link']) || !empty($cart_item['wplpg_token']) || !empty($cart_item['wplpg_hide_details'])) {
-                    return true;
+    if (function_exists('WC') && WC() && WC()->cart && !WC()->cart->is_empty()) {
+        foreach (WC()->cart->get_cart() as $cart_item) {
+            if (!empty($cart_item['wplpg_payment_link'])) {
+                $key = 'wplpg_' . $field;
+                if (array_key_exists($key, $cart_item)) {
+                    return !empty($cart_item[$key]) ? 1 : 0;
                 }
+                return in_array($field, ['hide_details', 'skip_validation'], true) ? 1 : 0;
             }
         }
+        return 0;
     }
 
-    return false;
+    if (function_exists('WC') && WC() && WC()->session) {
+        if (WC()->session->get('wplpg_payment_link') || WC()->session->get('custom_payment_amount')) {
+            $val = WC()->session->get('wplpg_' . $field);
+            if ($val !== null) {
+                return !empty($val) ? 1 : 0;
+            }
+            return in_array($field, ['hide_details', 'skip_validation'], true) ? 1 : 0;
+        }
+    }
+
+    return 0;
+}
+
+/**
+ * 获取当前请求生效的自定义结账货币（空字符串表示跟随店铺默认货币）。
+ */
+function wplpg_get_active_currency(): string
+{
+    static $resolving = false;
+    if ($resolving) {
+        return '';
+    }
+
+    $resolving = true;
+    try {
+        if (isset($_GET['wplpg_token'])) {
+            $token = sanitize_key((string) wp_unslash($_GET['wplpg_token']));
+            $data = wplpg_get_link_data($token);
+            if (is_array($data)) {
+                return wplpg_normalize_currency((string) ($data['currency'] ?? ''));
+            }
+            return '';
+        }
+
+        if (wplpg_is_payment_link_request()) {
+            return isset($_GET['currency'])
+                ? wplpg_normalize_currency((string) wp_unslash($_GET['currency']))
+                : '';
+        }
+
+        if (function_exists('WC') && WC() && WC()->cart && !WC()->cart->is_empty()) {
+            foreach (WC()->cart->get_cart() as $cart_item) {
+                if (!empty($cart_item['wplpg_payment_link'])) {
+                    return wplpg_normalize_currency((string) ($cart_item['wplpg_currency'] ?? ''));
+                }
+            }
+            return '';
+        }
+
+        if (function_exists('WC') && WC() && WC()->session && WC()->session->get('wplpg_payment_link')) {
+            return wplpg_normalize_currency((string) WC()->session->get('wplpg_currency', ''));
+        }
+
+        return '';
+    } finally {
+        $resolving = false;
+    }
+}
+
+/**
+ * 判断当前是否处于付款链接的纯支付结账模式（通用全主题）。
+ */
+function wplpg_is_pure_checkout(): bool
+{
+    return wplpg_get_active_link_flag('hide_details', 1) === 1;
 }
 
 
 /**
  * 获取当前付款链接请求的页面内容保留配置
  *
- * @return array
+ * @return array<string, int>
  */
-function wplpg_get_retention_options()
+function wplpg_get_retention_options(): array
 {
-    $defaults = [
-        'retain_products'      => 0,
-        'retain_billing'       => 0,
-        'retain_header_footer' => 0,
-        'retain_policy'        => 0,
+    return [
+        'retain_products'      => wplpg_get_active_link_flag('retain_products', 0),
+        'retain_billing'       => wplpg_get_active_link_flag('retain_billing', 0),
+        'retain_header_footer' => wplpg_get_active_link_flag('retain_header_footer', 0),
+        'retain_policy'        => wplpg_get_active_link_flag('retain_policy', 0),
     ];
-
-    if (isset($_GET['wplpg_token'])) {
-        $token = sanitize_key($_GET['wplpg_token']);
-        $data = wplpg_get_link_data($token);
-        if (is_array($data)) {
-            return [
-                'retain_products'      => !empty($data['retain_products']) ? 1 : 0,
-                'retain_billing'       => !empty($data['retain_billing']) ? 1 : 0,
-                'retain_header_footer' => !empty($data['retain_header_footer']) ? 1 : 0,
-                'retain_policy'        => !empty($data['retain_policy']) ? 1 : 0,
-            ];
-        }
-    }
-
-    if (function_exists('WC') && WC()->session) {
-        $rp = WC()->session->get('wplpg_retain_products');
-        $rb = WC()->session->get('wplpg_retain_billing');
-        $rh = WC()->session->get('wplpg_retain_header_footer');
-        $ry = WC()->session->get('wplpg_retain_policy');
-        if ($rp !== null || $rb !== null || $rh !== null || $ry !== null) {
-            return [
-                'retain_products'      => !empty($rp) ? 1 : 0,
-                'retain_billing'       => !empty($rb) ? 1 : 0,
-                'retain_header_footer' => !empty($rh) ? 1 : 0,
-                'retain_policy'        => !empty($ry) ? 1 : 0,
-            ];
-        }
-    }
-
-    if (function_exists('WC') && WC()->cart) {
-        foreach (WC()->cart->get_cart() as $cart_item) {
-            if (isset($cart_item['wplpg_retain_products']) || isset($cart_item['wplpg_retain_billing'])) {
-                return [
-                    'retain_products'      => !empty($cart_item['wplpg_retain_products']) ? 1 : 0,
-                    'retain_billing'       => !empty($cart_item['wplpg_retain_billing']) ? 1 : 0,
-                    'retain_header_footer' => !empty($cart_item['wplpg_retain_header_footer']) ? 1 : 0,
-                    'retain_policy'        => !empty($cart_item['wplpg_retain_policy']) ? 1 : 0,
-                ];
-            }
-        }
-    }
-
-    return $defaults;
 }
 
-function wplpg_is_retain_products()
+function wplpg_is_retain_products(): bool
 {
     $opts = wplpg_get_retention_options();
     return !empty($opts['retain_products']);
 }
 
-function wplpg_is_retain_billing()
+function wplpg_is_retain_billing(): bool
 {
     $opts = wplpg_get_retention_options();
     return !empty($opts['retain_billing']);
 }
 
-function wplpg_is_retain_header_footer()
+function wplpg_is_retain_header_footer(): bool
 {
     $opts = wplpg_get_retention_options();
     return !empty($opts['retain_header_footer']);
 }
 
-function wplpg_is_retain_policy()
+function wplpg_is_retain_policy(): bool
 {
     $opts = wplpg_get_retention_options();
     return !empty($opts['retain_policy']);
@@ -388,14 +578,14 @@ function wplpg_is_retain_policy()
 /**
  * 别名函数兼容旧版。
  */
-function wplpg_is_hide_details()
+function wplpg_is_hide_details(): bool
 {
-    return wplpg_is_pure_checkout();
+    return wplpg_get_active_link_flag('hide_details', 1) === 1;
 }
 
-function wplpg_is_skip_validation()
+function wplpg_is_skip_validation(): bool
 {
-    return wplpg_is_pure_checkout();
+    return wplpg_get_active_link_flag('skip_validation', 1) === 1;
 }
 
 /**
@@ -507,6 +697,7 @@ function wplpg_populate_cart_from_token($token)
 
     $product_id      = absint($data['product_id'] ?? 0);
     $amount          = (float) ($data['amount'] ?? 0);
+    $currency        = wplpg_normalize_currency((string) ($data['currency'] ?? ''));
     $variation_id    = absint($data['variation_id'] ?? 0);
     $attributes      = isset($data['attributes']) && is_array($data['attributes']) ? $data['attributes'] : [];
     $skip_validation      = isset($data['skip_validation']) ? (int) $data['skip_validation'] : 1;
@@ -533,7 +724,7 @@ function wplpg_populate_cart_from_token($token)
         $attributes = [];
     }
 
-    // 检查购物车中是否已经有该 Token 对应的商品与金额
+    // 检查购物车中是否已经有该 Token 对应的商品、金额与货币
     $already_in_cart = false;
     foreach (WC()->cart->get_cart() as $cart_item) {
         if (
@@ -543,7 +734,10 @@ function wplpg_populate_cart_from_token($token)
             absint($cart_item['product_id']) === $product_id &&
             absint($cart_item['variation_id']) === $variation_id &&
             isset($cart_item['custom_payment_amount']) &&
-            (float) $cart_item['custom_payment_amount'] === $amount
+            (float) $cart_item['custom_payment_amount'] === $amount &&
+            wplpg_normalize_currency((string) ($cart_item['wplpg_currency'] ?? '')) === $currency &&
+            (int) ($cart_item['wplpg_hide_details'] ?? 1) === $hide_details &&
+            (int) ($cart_item['wplpg_skip_validation'] ?? 1) === $skip_validation
         ) {
             $already_in_cart = true;
             break;
@@ -552,6 +746,21 @@ function wplpg_populate_cart_from_token($token)
 
     if (!$already_in_cart) {
         WC()->cart->empty_cart();
+
+        if (WC()->session) {
+            WC()->session->set('custom_payment_amount', $amount);
+            WC()->session->set('custom_payment_product', $product_id);
+            WC()->session->set('wplpg_payment_link', true);
+            WC()->session->set('wplpg_token', $token);
+            WC()->session->set('wplpg_currency', $currency);
+            WC()->session->set('wplpg_skip_validation', $skip_validation);
+            WC()->session->set('wplpg_hide_details', $hide_details);
+            WC()->session->set('wplpg_retain_products', $retain_products);
+            WC()->session->set('wplpg_retain_billing', $retain_billing);
+            WC()->session->set('wplpg_retain_header_footer', $retain_header_footer);
+            WC()->session->set('wplpg_retain_policy', $retain_policy);
+        }
+
         $cart_item_key = WC()->cart->add_to_cart(
             $product_id,
             1,
@@ -562,6 +771,7 @@ function wplpg_populate_cart_from_token($token)
                 'custom_payment_product'      => $product_id,
                 'wplpg_payment_link'          => true,
                 'wplpg_token'                 => $token,
+                'wplpg_currency'              => $currency,
                 'wplpg_skip_validation'       => $skip_validation,
                 'wplpg_hide_details'          => $hide_details,
                 'wplpg_retain_products'       => $retain_products,
@@ -580,18 +790,12 @@ function wplpg_populate_cart_from_token($token)
         WC()->cart->maybe_set_cart_cookies();
 
         if (WC()->session) {
-            WC()->session->set('custom_payment_amount', $amount);
-            WC()->session->set('custom_payment_product', $product_id);
-            WC()->session->set('wplpg_payment_link', true);
-            WC()->session->set('wplpg_token', $token);
-            WC()->session->set('wplpg_skip_validation', $skip_validation);
-            WC()->session->set('wplpg_hide_details', $hide_details);
-            WC()->session->set('wplpg_retain_products', $retain_products);
-            WC()->session->set('wplpg_retain_billing', $retain_billing);
-            WC()->session->set('wplpg_retain_header_footer', $retain_header_footer);
-            WC()->session->set('wplpg_retain_policy', $retain_policy);
             WC()->session->save_data();
         }
+    } elseif (WC()->session) {
+        WC()->session->set('wplpg_payment_link', true);
+        WC()->session->set('wplpg_token', $token);
+        WC()->session->set('wplpg_currency', $currency);
     }
 
     return true;
@@ -600,10 +804,10 @@ function wplpg_populate_cart_from_token($token)
 /**
  * 监听 URL 中携带的 wplpg_token 参数（兜底移动端 302 Cookie 丢失情况）。
  */
-function wplpg_check_query_token()
+function wplpg_check_query_token(): void
 {
     if (isset($_GET['wplpg_token'])) {
-        $token = sanitize_key($_GET['wplpg_token']);
+        $token = sanitize_key((string) wp_unslash($_GET['wplpg_token']));
         $res = wplpg_populate_cart_from_token($token);
         if (is_wp_error($res)) {
             if (function_exists('wc_add_notice')) {
@@ -620,14 +824,14 @@ add_action('wp_loaded', 'wplpg_check_query_token', 20);
  * 匹配 24 位十六进制 Token。
  * 在限定时间内多次打开均一直有效并重置购物车为指定商品与金额。
  */
-function wplpg_handle_short_link()
+function wplpg_handle_short_link(): void
 {
     if (!function_exists('wc_get_checkout_url')) {
         return;
     }
 
     $request_uri = isset($_SERVER['REQUEST_URI'])
-        ? wp_unslash($_SERVER['REQUEST_URI'])
+        ? (string) wp_unslash($_SERVER['REQUEST_URI'])
         : '';
 
     $path = wp_parse_url($request_uri, PHP_URL_PATH);
@@ -682,11 +886,13 @@ add_filter('body_class', function ($classes) {
 /**
  * 适用于任何 WordPress 主题/FSE 模板的纯净结账样式与脚本
  */
-function wplpg_render_pure_checkout_assets()
+function wplpg_render_pure_checkout_assets(): void
 {
-    if (!wplpg_is_pure_checkout()) {
+    static $rendered = false;
+    if ($rendered || !wplpg_is_pure_checkout()) {
         return;
     }
+    $rendered = true;
 
     $retain_hf       = wplpg_is_retain_header_footer();
     $retain_policy   = wplpg_is_retain_policy();
@@ -1125,9 +1331,9 @@ add_action('woocommerce_review_order_before_payment', function () {
     }
     $total_html = (function_exists('WC') && WC()->cart) ? WC()->cart->get_total() : '';
     ?>
-    <div class=wplpg-payment-amount-banner>
-        <span class=wplpg-banner-label><?php echo esc_html__('Total', 'woocommerce'); ?></span>
-        <span class=wplpg-banner-amount><?php echo wp_kses_post($total_html); ?></span>
+    <div class="wplpg-payment-amount-banner">
+        <span class="wplpg-banner-label"><?php echo esc_html__('Total', 'woocommerce'); ?></span>
+        <span class="wplpg-banner-amount"><?php echo wp_kses_post($total_html); ?></span>
     </div>
     <?php
 }, 10);
@@ -1264,7 +1470,7 @@ function wplpg_get_client_ip()
 
     foreach ($headers as $header) {
         if (!empty($_SERVER[$header])) {
-            $ip_list = explode(',', sanitize_text_field($_SERVER[$header]));
+            $ip_list = explode(',', sanitize_text_field((string) wp_unslash($_SERVER[$header])));
             $ip = trim($ip_list[0]);
             if (filter_var($ip, FILTER_VALIDATE_IP)) {
                 return $ip;
@@ -1273,7 +1479,7 @@ function wplpg_get_client_ip()
     }
 
     if (class_exists('WC_Geolocation')) {
-        return WC_Geolocation::get_ip_address();
+        return (string) WC_Geolocation::get_ip_address();
     }
 
     return '';
@@ -1281,12 +1487,14 @@ function wplpg_get_client_ip()
 
 /**
  * 智能探测买家地理位置（IP 归属国与地区）
+ *
+ * @return array<string, string>
  */
-function wplpg_detect_customer_geo()
+function wplpg_detect_customer_geo(): array
 {
     // 1. Cloudflare 边缘节点国家代码
     if (!empty($_SERVER['HTTP_CF_IPCOUNTRY'])) {
-        $cf_country = strtoupper(sanitize_text_field($_SERVER['HTTP_CF_IPCOUNTRY']));
+        $cf_country = strtoupper(sanitize_text_field((string) wp_unslash($_SERVER['HTTP_CF_IPCOUNTRY'])));
         if (strlen($cf_country) === 2 && $cf_country !== 'XX' && $cf_country !== 'T1') {
             return ['country' => $cf_country, 'state' => '', 'city' => '', 'postcode' => ''];
         }
@@ -1298,23 +1506,23 @@ function wplpg_detect_customer_geo()
         $geo = WC_Geolocation::geolocate_ip($ip, true, false);
         if (!empty($geo['country'])) {
             return [
-                'country'  => strtoupper($geo['country']),
-                'state'    => !empty($geo['state']) ? $geo['state'] : '',
-                'city'     => !empty($geo['city']) ? $geo['city'] : '',
-                'postcode' => !empty($geo['postcode']) ? $geo['postcode'] : '',
+                'country'  => strtoupper((string) $geo['country']),
+                'state'    => !empty($geo['state']) ? (string) $geo['state'] : '',
+                'city'     => !empty($geo['city']) ? (string) $geo['city'] : '',
+                'postcode' => !empty($geo['postcode']) ? (string) $geo['postcode'] : '',
             ];
         }
     }
 
     // 3. 店铺基础国家兜底
     if (function_exists('WC') && WC() && isset(WC()->countries)) {
-        $base_country = WC()->countries->get_base_country();
-        if (!empty($base_country)) {
+        $base_country = (string) WC()->countries->get_base_country();
+        if ($base_country !== '') {
             return [
                 'country'  => strtoupper($base_country),
-                'state'    => WC()->countries->get_base_state() ?: '',
-                'city'     => WC()->countries->get_base_city() ?: '',
-                'postcode' => WC()->countries->get_base_postcode() ?: '',
+                'state'    => (string) (WC()->countries->get_base_state() ?: ''),
+                'city'     => (string) (WC()->countries->get_base_city() ?: ''),
+                'postcode' => (string) (WC()->countries->get_base_postcode() ?: ''),
             ];
         }
     }
@@ -1423,22 +1631,23 @@ function wplpg_get_smart_billing_defaults($country = 'US')
 /**
  * 动态生成合法站点域名邮箱（杜绝未解析的假域名触发风控）
  */
-function wplpg_generate_smart_email()
+function wplpg_generate_smart_email(): string
 {
     $host = '';
     if (function_exists('home_url')) {
-        $host = parse_url(home_url(), PHP_URL_HOST);
+        $parsed = wp_parse_url(home_url(), PHP_URL_HOST);
+        $host = is_string($parsed) ? $parsed : '';
     }
-    if (empty($host) && !empty($_SERVER['HTTP_HOST'])) {
-        $host = $_SERVER['HTTP_HOST'];
+    if ($host === '' && !empty($_SERVER['HTTP_HOST'])) {
+        $host = (string) wp_unslash($_SERVER['HTTP_HOST']);
     }
-    if (empty($host) && !empty($_SERVER['SERVER_NAME'])) {
-        $host = $_SERVER['SERVER_NAME'];
+    if ($host === '' && !empty($_SERVER['SERVER_NAME'])) {
+        $host = (string) wp_unslash($_SERVER['SERVER_NAME']);
     }
 
-    $host = preg_replace('/^www\./i', '', trim(sanitize_text_field($host)));
+    $host = (string) preg_replace('/^www\./i', '', trim(sanitize_text_field($host)));
 
-    if (empty($host) || !strpos($host, '.')) {
+    if ($host === '' || strpos($host, '.') === false) {
         $host = 'order-service.shop';
     }
 
@@ -1458,13 +1667,20 @@ add_action('woocommerce_checkout_create_order', function ($order, $data) {
     if (function_exists('WC') && WC()->cart) {
         foreach (WC()->cart->get_cart() as $cart_item) {
             if (!empty($cart_item['wplpg_payment_link']) && !empty($cart_item['wplpg_token'])) {
-                $token = sanitize_key($cart_item['wplpg_token']);
+                $token = sanitize_key((string) $cart_item['wplpg_token']);
                 $link_data = wplpg_get_link_data($token);
                 if (!is_array($link_data) || (absint($link_data['expire_at'] ?? 0) > 0 && time() > absint($link_data['expire_at']))) {
                     throw new Exception(__('该付款链接已超过有效时间，已被系统自动关闭，禁止创建订单。', 'woocommerce'));
                 }
             }
         }
+    }
+
+    // 写入自定义结账货币到订单持久化存储（确保支付网关扣款与回调验签完全一致）
+    $active_currency = wplpg_get_active_currency();
+    if ($active_currency !== '') {
+        $order->set_currency($active_currency);
+        $order->update_meta_data('_wplpg_custom_currency', $active_currency);
     }
 
     if (!wplpg_is_skip_validation()) {
@@ -1623,7 +1839,7 @@ add_action('wp_ajax_wplpg_get_variation', 'wplpg_ajax_get_variation');
 /**
  * AJAX：生成短链接。
  */
-function wplpg_ajax_create_short_link()
+function wplpg_ajax_create_short_link(): void
 {
     check_ajax_referer('wplpg_create_short_link', 'nonce');
 
@@ -1632,15 +1848,26 @@ function wplpg_ajax_create_short_link()
     }
 
     $product_id = absint($_POST['product_id'] ?? 0);
+    $raw_currency = isset($_POST['currency']) ? (string) wp_unslash($_POST['currency']) : '';
+    $currency = wplpg_normalize_currency($raw_currency);
+    if (trim($raw_currency) !== '' && $currency === '') {
+        wp_send_json_error('所选结账货币代码无效。');
+    }
+
     $amount = isset($_POST['amount'])
-        ? (float) wc_format_decimal(wp_unslash($_POST['amount']))
-        : 0;
+        ? (float) wc_format_decimal((string) wp_unslash($_POST['amount']), wplpg_get_currency_decimals($currency))
+        : 0.0;
     $variation_id = absint($_POST['variation_id'] ?? 0);
     $expire_seconds = isset($_POST['expire_seconds']) ? (int) $_POST['expire_seconds'] : 86400;
     $skip_validation = isset($_POST['skip_validation']) ? (int) $_POST['skip_validation'] : 1;
     $hide_details = isset($_POST['hide_details']) ? (int) $_POST['hide_details'] : 1;
 
-    if ($hide_details) {
+    $retain_products      = !empty($_POST['retain_products']) ? 1 : 0;
+    $retain_billing       = !empty($_POST['retain_billing']) ? 1 : 0;
+    $retain_header_footer = !empty($_POST['retain_header_footer']) ? 1 : 0;
+    $retain_policy        = !empty($_POST['retain_policy']) ? 1 : 0;
+
+    if ($hide_details && !$retain_billing) {
         $skip_validation = 1;
     }
 
@@ -1661,7 +1888,7 @@ function wplpg_ajax_create_short_link()
     $attributes = [];
 
     if ($product->is_type('variable')) {
-        $passed_attributes = isset($_POST['attributes']) ? json_decode(wp_unslash($_POST['attributes']), true) : [];
+        $passed_attributes = isset($_POST['attributes']) ? json_decode((string) wp_unslash($_POST['attributes']), true) : [];
         $resolved = wplpg_resolve_variation_and_attributes($product_id, $variation_id, is_array($passed_attributes) ? $passed_attributes : []);
         $variation_id = $resolved['variation_id'];
         $attributes   = $resolved['attributes'];
@@ -1674,11 +1901,6 @@ function wplpg_ajax_create_short_link()
         $attributes = [];
     }
 
-    $retain_products      = !empty($_POST['retain_products']) ? 1 : 0;
-    $retain_billing       = !empty($_POST['retain_billing']) ? 1 : 0;
-    $retain_header_footer = !empty($_POST['retain_header_footer']) ? 1 : 0;
-    $retain_policy        = !empty($_POST['retain_policy']) ? 1 : 0;
-
     $link = wplpg_create_short_link(
         $product_id,
         $amount,
@@ -1690,17 +1912,25 @@ function wplpg_ajax_create_short_link()
         $retain_products,
         $retain_billing,
         $retain_header_footer,
-        $retain_policy
+        $retain_policy,
+        $currency
     );
 
     $expire_text = $expire_seconds > 0
         ? wp_date('Y-m-d H:i:s', time() + $expire_seconds) . '（' . wplpg_format_duration($expire_seconds) . '内有效，超时严格禁止付款）'
         : '永久有效';
 
+    $store_currency = function_exists('get_woocommerce_currency') ? (string) get_woocommerce_currency() : 'USD';
+    $currency_label = $currency !== ''
+        ? $currency
+        : ('跟随店铺默认 (' . $store_currency . ')');
+
     wp_send_json_success([
         'link'                 => $link,
         'expire_text'          => $expire_text,
         'expire_secs'          => $expire_seconds,
+        'currency'             => $currency,
+        'currency_label'       => $currency_label,
         'skip_validation'      => $skip_validation,
         'hide_details'         => $hide_details,
         'retain_products'      => $retain_products,
@@ -1714,24 +1944,33 @@ add_action('wp_ajax_wplpg_create_short_link', 'wplpg_ajax_create_short_link');
 /**
  * 保留旧版参数链接功能。
  */
-add_action('wp_loaded', function () {
+add_action('wp_loaded', function (): void {
     if (!isset($_GET['add-to-cart'])) {
         return;
     }
 
     if (wplpg_is_payment_link_request()) {
+        $currency = isset($_GET['currency'])
+            ? wplpg_normalize_currency((string) wp_unslash($_GET['currency']))
+            : '';
+
         wplpg_set_session(
             'custom_payment_amount',
-            (float) wc_format_decimal(wp_unslash($_GET['amount']))
+            (float) wc_format_decimal((string) wp_unslash($_GET['amount']), wplpg_get_currency_decimals($currency))
         );
 
         wplpg_set_session(
             'custom_payment_product',
             absint($_GET['add-to-cart'])
         );
+
+        wplpg_set_session('wplpg_payment_link', true);
+        wplpg_set_session('wplpg_currency', $currency);
     } else {
         wplpg_unset_session('custom_payment_amount');
         wplpg_unset_session('custom_payment_product');
+        wplpg_unset_session('wplpg_payment_link');
+        wplpg_unset_session('wplpg_currency');
     }
 });
 
@@ -1746,7 +1985,10 @@ add_filter(
         }
 
         $requested_product_id = absint($_GET['add-to-cart']);
-        $amount = (float) wc_format_decimal(wp_unslash($_GET['amount']));
+        $currency = isset($_GET['currency'])
+            ? wplpg_normalize_currency((string) wp_unslash($_GET['currency']))
+            : '';
+        $amount = (float) wc_format_decimal((string) wp_unslash($_GET['amount']), wplpg_get_currency_decimals($currency));
         $product = wc_get_product($requested_product_id);
 
         if (
@@ -1762,6 +2004,7 @@ add_filter(
         $cart_item_data['custom_payment_amount'] = $amount;
         $cart_item_data['custom_payment_product'] = $requested_product_id;
         $cart_item_data['wplpg_payment_link'] = true;
+        $cart_item_data['wplpg_currency'] = $currency;
 
         return $cart_item_data;
     },
@@ -1781,6 +2024,7 @@ add_filter(
                 'custom_payment_product',
                 'wplpg_payment_link',
                 'wplpg_token',
+                'wplpg_currency',
                 'wplpg_skip_validation',
                 'wplpg_hide_details',
                 'wplpg_retain_products',
@@ -1800,19 +2044,23 @@ add_filter(
             !empty($cart_item['data']) &&
             is_callable([$cart_item['data'], 'set_price'])
         ) {
-            $cart_item['data']->set_price((float) $cart_item['custom_payment_amount']);
+            $amount = (float) $cart_item['custom_payment_amount'];
+            $cart_item['data']->set_price($amount);
+            if (is_callable([$cart_item['data'], 'update_meta_data'])) {
+                $cart_item['data']->update_meta_data('_wplpg_locked_price', (string) $amount);
+            }
         }
 
         return $cart_item;
     },
-    20,
+    99999,
     2
 );
 
 /**
- * 应用自定义价格。
+ * 应用自定义价格并锁定内存商品单价（防止多币种插件二次汇率换算）。
  */
-function wplpg_apply_custom_price($cart_item)
+function wplpg_apply_custom_price(array $cart_item): array
 {
     if (
         empty($cart_item['wplpg_payment_link']) ||
@@ -1829,15 +2077,93 @@ function wplpg_apply_custom_price($cart_item)
         is_callable([$cart_item['data'], 'set_price'])
     ) {
         $cart_item['data']->set_price($amount);
+        if (is_callable([$cart_item['data'], 'update_meta_data'])) {
+            $cart_item['data']->update_meta_data('_wplpg_locked_price', (string) $amount);
+        }
     }
 
     return $cart_item;
 }
 
-add_filter('woocommerce_add_cart_item', 'wplpg_apply_custom_price', 20);
-add_filter('woocommerce_cart_item_from_session', 'wplpg_apply_custom_price', 20);
+add_filter('woocommerce_add_cart_item', 'wplpg_apply_custom_price', 99999);
+add_filter('woocommerce_cart_item_from_session', 'wplpg_apply_custom_price', 99999);
 
-add_action('woocommerce_before_calculate_totals', function ($cart) {
+/**
+ * 锁定付款链接购物车商品的内存价格，避免被 WOOCS/CURCY/WPML 等插件按汇率重复乘除。
+ *
+ * @param mixed      $price
+ * @param WC_Product $product
+ * @return mixed
+ */
+function wplpg_lock_custom_product_price($price, $product)
+{
+    if (is_object($product) && is_callable([$product, 'get_meta'])) {
+        $locked = $product->get_meta('_wplpg_locked_price', true);
+        if ($locked !== '' && is_numeric($locked) && (float) $locked > 0) {
+            return (float) $locked;
+        }
+    }
+
+    return $price;
+}
+add_filter('woocommerce_product_get_price', 'wplpg_lock_custom_product_price', PHP_INT_MAX, 2);
+add_filter('woocommerce_product_variation_get_price', 'wplpg_lock_custom_product_price', PHP_INT_MAX, 2);
+
+/**
+ * 在安全的前台结账上下文中动态切换 WooCommerce 当前结账货币与小数位数。
+ */
+function wplpg_filter_checkout_currency(string $currency): string
+{
+    static $in_filter = false;
+    if ($in_filter) {
+        return $currency;
+    }
+
+    if (!wplpg_is_checkout_currency_context()) {
+        return $currency;
+    }
+
+    $in_filter = true;
+    try {
+        $active_currency = wplpg_get_active_currency();
+        return $active_currency !== '' ? $active_currency : $currency;
+    } finally {
+        $in_filter = false;
+    }
+}
+add_filter('woocommerce_currency', 'wplpg_filter_checkout_currency', PHP_INT_MAX);
+
+/**
+ * 适配自定义货币的小数位数（支持 JPY/KRW 等零小数货币与 2/3 位小数货币）。
+ *
+ * @param int|string $decimals
+ * @return int
+ */
+function wplpg_filter_price_decimals($decimals): int
+{
+    static $in_filter = false;
+    if ($in_filter) {
+        return absint($decimals);
+    }
+
+    if (!wplpg_is_checkout_currency_context()) {
+        return absint($decimals);
+    }
+
+    $in_filter = true;
+    try {
+        $active_currency = wplpg_get_active_currency();
+        if ($active_currency !== '') {
+            return wplpg_get_currency_decimals($active_currency);
+        }
+        return absint($decimals);
+    } finally {
+        $in_filter = false;
+    }
+}
+add_filter('wc_get_price_decimals', 'wplpg_filter_price_decimals', PHP_INT_MAX);
+
+add_action('woocommerce_before_calculate_totals', function ($cart): void {
     if (is_admin() && !defined('DOING_AJAX')) {
         return;
     }
@@ -1845,7 +2171,7 @@ add_action('woocommerce_before_calculate_totals', function ($cart) {
     $has_expired = false;
     foreach ($cart->get_cart() as $cart_item_key => $cart_item) {
         if (!empty($cart_item['wplpg_payment_link']) && !empty($cart_item['wplpg_token'])) {
-            $token = sanitize_key($cart_item['wplpg_token']);
+            $token = sanitize_key((string) $cart_item['wplpg_token']);
             $link_data = wplpg_get_link_data($token);
             if (!is_array($link_data) || (absint($link_data['expire_at'] ?? 0) > 0 && time() > absint($link_data['expire_at']))) {
                 $has_expired = true;
@@ -1860,6 +2186,7 @@ add_action('woocommerce_before_calculate_totals', function ($cart) {
         wplpg_unset_session('custom_payment_product');
         wplpg_unset_session('wplpg_payment_link');
         wplpg_unset_session('wplpg_token');
+        wplpg_unset_session('wplpg_currency');
         if (function_exists('wc_add_notice')) {
             wc_add_notice(__('该付款链接已超过设定的有效时间，已严格失效并关闭，禁止支付。', 'woocommerce'), 'error');
         }
@@ -1869,7 +2196,7 @@ add_action('woocommerce_before_calculate_totals', function ($cart) {
     foreach ($cart->get_cart() as $cart_item) {
         wplpg_apply_custom_price($cart_item);
     }
-}, 20);
+}, PHP_INT_MAX);
 
 /**
  * 旧版付款链接清空原购物车。
@@ -1897,9 +2224,12 @@ add_filter(
     2
 );
 
-add_action('woocommerce_cart_emptied', function () {
+add_action('woocommerce_cart_emptied', function (): void {
     wplpg_unset_session('custom_payment_amount');
     wplpg_unset_session('custom_payment_product');
+    wplpg_unset_session('wplpg_payment_link');
+    wplpg_unset_session('wplpg_token');
+    wplpg_unset_session('wplpg_currency');
     wplpg_unset_session('wplpg_skip_validation');
     wplpg_unset_session('wplpg_hide_details');
     wplpg_unset_session('wplpg_retain_products');
@@ -1909,281 +2239,9 @@ add_action('woocommerce_cart_emptied', function () {
 });
 
 /**
- * 插件自动更新类（通过 GitHub Releases 实现多站点一键检查与无缝覆盖升级）。
- */
-class WPLPG_Plugin_Updater
-{
-    protected $plugin_file;
-    protected $plugin_basename;
-    protected $slug;
-    protected $version;
-    protected $github_repo;
-
-    public function __construct($plugin_file, $version = '', $github_repo = 'wuyou2001/wc-payment-link-generator')
-    {
-        $this->plugin_file = $plugin_file;
-        $this->plugin_basename = plugin_basename($plugin_file);
-        $this->slug = dirname($this->plugin_basename);
-        if ($this->slug === '.' || empty($this->slug)) {
-            $this->slug = 'wc-payment-link-generator';
-        }
-
-        // 单点真实源：自动从主文件头动态解析版本号，杜绝版本号不一致
-        if (empty($version)) {
-            if (function_exists('get_file_data')) {
-                $file_data = get_file_data($plugin_file, ['Version' => 'Version']);
-                $version = !empty($file_data['Version']) ? $file_data['Version'] : '1.0.0';
-            } else {
-                $content = @file_get_contents($plugin_file, false, null, 0, 8192);
-                if ($content && preg_match('/^[ 	\/*#@]*Version:(.*)$/mi', $content, $match)) {
-                    $version = trim($match[1]);
-                } else {
-                    $version = '1.0.0';
-                }
-            }
-        }
-        $this->version = ltrim($version, 'vV');
-        $this->github_repo = trim((string) get_option('wplpg_github_repo', $github_repo));
-        if (empty($this->github_repo)) {
-            $this->github_repo = $github_repo;
-        }
-
-        add_filter('pre_set_site_transient_update_plugins', [$this, 'check_update']);
-        add_filter('plugins_api', [$this, 'plugin_popup'], 20, 3);
-        add_filter('upgrader_source_selection', [$this, 'source_selection'], 10, 4);
-        add_filter('upgrader_post_install', [$this, 'post_install'], 10, 3);
-    }
-
-    public function get_github_repo()
-    {
-        $repo = trim((string) get_option('wplpg_github_repo', $this->github_repo));
-        return !empty($repo) ? $repo : $this->github_repo;
-    }
-
-    public function get_release_info($force_check = false)
-    {
-        $transient_key = 'wplpg_gh_release_' . md5($this->get_github_repo());
-        if (!$force_check) {
-            $cached = get_transient($transient_key);
-            if (is_array($cached)) {
-                return $cached;
-            }
-        }
-
-        $repo = $this->get_github_repo();
-        $headers = [
-            'timeout'    => 10,
-            'user-agent' => 'WordPress/' . get_bloginfo('version') . '; ' . home_url(),
-            'headers'    => [
-                'Accept' => 'application/vnd.github.v3+json',
-            ],
-        ];
-
-        // 1. 优先请求 GitHub Releases
-        $api_url = 'https://api.github.com/repos/' . $repo . '/releases/latest';
-        $response = wp_remote_get($api_url, $headers);
-        $release_tag = '';
-        $release_data = null;
-
-        if (!is_wp_error($response) && wp_remote_retrieve_response_code($response) === 200) {
-            $data = json_decode(wp_remote_retrieve_body($response), true);
-            if (is_array($data) && !empty($data['tag_name'])) {
-                $release_data = $data;
-                $release_tag = ltrim($data['tag_name'], 'v');
-            }
-        }
-
-        // 2. 同时检查 Git Tags，自动比对最新 Tag 版本（确保无论是否在网页创建 Release 都能及时收到更新）
-        $tags_url = 'https://api.github.com/repos/' . $repo . '/tags';
-        $tags_response = wp_remote_get($tags_url, $headers);
-
-        if (!is_wp_error($tags_response) && wp_remote_retrieve_response_code($tags_response) === 200) {
-            $tags_data = json_decode(wp_remote_retrieve_body($tags_response), true);
-            if (is_array($tags_data) && !empty($tags_data[0]['name'])) {
-                $latest_tag = $tags_data[0];
-                $tag_version = ltrim($latest_tag['name'], 'v');
-                if (empty($release_data) || version_compare($tag_version, $release_tag, '>')) {
-                    $data = [
-                        'tag_name'     => $latest_tag['name'],
-                        'html_url'     => 'https://github.com/' . $repo . '/releases/tag/' . rawurlencode($latest_tag['name']),
-                        'body'         => '版本 ' . $latest_tag['name'] . ' 更新（包含最新防风控智能合规兜底机制与优化）。',
-                        'zipball_url'  => 'https://raw.githubusercontent.com/' . $repo . '/' . rawurlencode($latest_tag['name']) . '/wc-payment-link-generator.zip',
-                        'assets'       => [
-                            [
-                                'name' => 'wc-payment-link-generator.zip',
-                                'browser_download_url' => 'https://raw.githubusercontent.com/' . $repo . '/' . rawurlencode($latest_tag['name']) . '/wc-payment-link-generator.zip',
-                            ],
-                            [
-                                'name' => 'package.zip',
-                                'browser_download_url' => 'https://raw.githubusercontent.com/' . $repo . '/main/wc-payment-link-generator.zip',
-                            ]
-                        ],
-                        'published_at' => gmdate('Y-m-d H:i:s'),
-                    ];
-                    set_transient($transient_key, $data, 12 * HOUR_IN_SECONDS);
-                    return $data;
-                }
-            }
-        }
-
-        if (!empty($release_data)) {
-            set_transient($transient_key, $release_data, 12 * HOUR_IN_SECONDS);
-            return $release_data;
-        }
-
-        return false;
-    }
-
-    public function check_update($transient)
-    {
-        if (empty($transient->checked)) {
-            return $transient;
-        }
-
-        $release = $this->get_release_info();
-        if (!$release) {
-            return $transient;
-        }
-
-        $new_version = ltrim($release['tag_name'], 'vV');
-        if (version_compare($new_version, $this->version, '>')) {
-            $package_url = '';
-            if (!empty($release['assets']) && is_array($release['assets'])) {
-                foreach ($release['assets'] as $asset) {
-                    if (isset($asset['name']) && preg_match('/\.zip$/i', $asset['name'])) {
-                        $package_url = $asset['browser_download_url'];
-                        break;
-                    }
-                }
-            }
-            if (empty($package_url) && !empty($release['zipball_url'])) {
-                $package_url = $release['zipball_url'];
-            }
-
-            $item = (object) [
-                'id'            => $this->plugin_basename,
-                'slug'          => $this->slug,
-                'plugin'        => $this->plugin_basename,
-                'new_version'   => $new_version,
-                'url'           => $release['html_url'] ?? ('https://github.com/' . $this->get_github_repo()),
-                'package'       => $package_url,
-                'icons'         => [],
-                'banners'       => [],
-                'banners_rtl'   => [],
-                'tested'        => '',
-                'requires_php'  => '7.4',
-                'compatibility' => new stdClass(),
-            ];
-
-            $transient->response[$this->plugin_basename] = $item;
-        }
-
-        return $transient;
-    }
-
-    public function plugin_popup($result, $action, $args)
-    {
-        if ($action !== 'plugin_information') {
-            return $result;
-        }
-
-        if (empty($args->slug) || ($args->slug !== $this->slug && $args->slug !== $this->plugin_basename)) {
-            return $result;
-        }
-
-        $release = $this->get_release_info();
-        if (!$release) {
-            return $result;
-        }
-
-        $new_version = ltrim($release['tag_name'], 'vV');
-        $changelog = !empty($release['body']) ? nl2br(esc_html($release['body'])) : '暂无详细更新说明。';
-
-        $res = new stdClass();
-        $res->name           = 'WooCommerce 付款链接生成器';
-        $res->slug           = $this->slug;
-        $res->version        = $new_version;
-        $res->author         = '<a href="https://github.com/' . esc_attr($this->get_github_repo()) . '">Wwnine</a>';
-        $res->homepage       = 'https://github.com/' . esc_attr($this->get_github_repo());
-        $res->requires       = '5.4';
-        $res->tested         = '6.7';
-        $res->requires_php   = '7.4';
-        $res->last_updated   = $release['published_at'] ?? gmdate('Y-m-d H:i:s');
-        $res->sections       = [
-            'description' => '在 WooCommerce 后台生成自定义金额付款链接，支持短链接、跳过订单验证与纯净结账模式，全主题自适应并支持 GitHub 一键自动更新。',
-            'changelog'   => $changelog,
-        ];
-
-        return $res;
-    }
-
-    /**
-     * 自动校验与校正解压目录（防止 GitHub zip 嵌套子文件夹或目录名不匹配导致安装失败）。
-     */
-    public function source_selection($source, $remote_source, $upgrader, $hook_extra = [])
-    {
-        global $wp_filesystem;
-
-        if (empty($hook_extra['plugin']) || $hook_extra['plugin'] !== $this->plugin_basename) {
-            return $source;
-        }
-
-        // 如果解压目录里嵌套了 wc-payment-link-generator 目录，提升该子目录
-        $nested_dir = trailingslashit($source) . $this->slug;
-        if ($wp_filesystem->is_dir($nested_dir)) {
-            return trailingslashit($nested_dir);
-        }
-
-        // 纠偏解压根目录为插件标准 slug 目录名
-        $corrected_source = trailingslashit($remote_source) . $this->slug . '/';
-        if ($source !== $corrected_source) {
-            $wp_filesystem->move($source, $corrected_source);
-            return $corrected_source;
-        }
-
-        return $source;
-    }
-
-    public function post_install($true, $hook_extra, $result)
-    {
-        global $wp_filesystem;
-
-        if (empty($hook_extra['plugin']) || $hook_extra['plugin'] !== $this->plugin_basename) {
-            return $result;
-        }
-
-        $proper_destination = trailingslashit(WP_PLUGIN_DIR) . $this->slug;
-        if (trailingslashit($result['destination']) !== trailingslashit($proper_destination)) {
-            $wp_filesystem->move($result['destination'], $proper_destination, true);
-            $result['destination'] = $proper_destination;
-        }
-
-        activate_plugin($this->plugin_basename);
-        return $result;
-    }
-}
-
-/**
- * 实例化自动更新器
- */
-function wplpg_get_updater_instance()
-{
-    static $instance = null;
-    if ($instance === null) {
-        $instance = new WPLPG_Plugin_Updater(__FILE__, '', 'wuyou2001/wc-payment-link-generator');
-    }
-    return $instance;
-}
-add_action('init', function () {
-    if (is_admin()) {
-        wplpg_get_updater_instance();
-    }
-});
-
-/**
  * 后台菜单。
  */
-add_action('admin_menu', function () {
+add_action('admin_menu', function (): void {
     add_menu_page(
         '生成付款链接',
         '生成付款链接',
@@ -2198,7 +2256,7 @@ add_action('admin_menu', function () {
 /**
  * 后台页面。
  */
-function generate_payment_link_page()
+function generate_payment_link_page(): void
 {
     if (
         isset($_POST['wplpg_save_checkout_slug']) &&
@@ -2206,13 +2264,13 @@ function generate_payment_link_page()
     ) {
         $checkout_page_id = wc_get_page_id('checkout');
         $new_slug = sanitize_title(
-            wp_unslash($_POST['wplpg_checkout_slug'] ?? '')
+            (string) wp_unslash($_POST['wplpg_checkout_slug'] ?? '')
         );
 
 
         if (
             $checkout_page_id > 0 &&
-            $new_slug &&
+            $new_slug !== '' &&
             current_user_can('edit_post', $checkout_page_id)
         ) {
             $updated = wp_update_post(
@@ -2243,10 +2301,13 @@ function generate_payment_link_page()
 
     $checkout_page_id = wc_get_page_id('checkout');
     $checkout_slug = $checkout_page_id > 0
-        ? get_post_field('post_name', $checkout_page_id)
+        ? (string) get_post_field('post_name', $checkout_page_id)
         : 'checkout';
 
     $checkout_url = wc_get_checkout_url();
+    $store_currency = function_exists('get_woocommerce_currency') ? (string) get_woocommerce_currency() : 'USD';
+    $all_currencies = wplpg_get_supported_currencies();
+    $popular_currency_codes = ['USD', 'EUR', 'GBP', 'AUD', 'CAD', 'JPY', 'HKD', 'SGD', 'CNY', 'TWD'];
     $random_products = [];
 
     $products = wc_get_products([
@@ -2306,6 +2367,34 @@ function generate_payment_link_page()
                                 min="0.01"
                                 step="0.01"
                                 required>
+                        </div>
+
+                        <div class="wplpg-field">
+                            <label for="wplpg-currency">结账货币</label>
+                            <select id="wplpg-currency">
+                                <option value="">跟随店铺默认货币（<?php echo esc_html($store_currency); ?>）</option>
+                                <?php if (!empty($all_currencies)): ?>
+                                    <optgroup label="常用结账货币">
+                                        <?php foreach ($popular_currency_codes as $code): ?>
+                                            <?php if (isset($all_currencies[$code])): ?>
+                                                <option value="<?php echo esc_attr($code); ?>">
+                                                    <?php echo esc_html($code . ' - ' . wp_strip_all_tags((string) $all_currencies[$code])); ?>
+                                                </option>
+                                            <?php endif; ?>
+                                        <?php endforeach; ?>
+                                    </optgroup>
+                                    <optgroup label="全部支持货币">
+                                        <?php foreach ($all_currencies as $code => $name): ?>
+                                            <option value="<?php echo esc_attr((string) $code); ?>">
+                                                <?php echo esc_html((string) $code . ' - ' . wp_strip_all_tags((string) $name)); ?>
+                                            </option>
+                                        <?php endforeach; ?>
+                                    </optgroup>
+                                <?php endif; ?>
+                            </select>
+                            <p class="wplpg-help">
+                                留空则跟随店铺默认货币；指定货币后，结账页面、订单记录及支付网关将直接按所选货币与金额结算（不做汇率换算），请确认已启用的支付网关支持该货币。
+                            </p>
                         </div>
 
                         <div class="wplpg-field">
@@ -2602,11 +2691,26 @@ function generate_payment_link_page()
             const products = <?php echo wp_json_encode($random_products); ?>;
             const ajaxUrl = <?php echo wp_json_encode($ajax_url); ?>;
             const nonce = <?php echo wp_json_encode($nonce); ?>;
+            const zeroDecimalCurrencies = <?php echo wp_json_encode(wplpg_get_zero_decimal_currencies()); ?>;
 
             const form = document.getElementById('wplpg-form');
             const productInput = document.getElementById('wplpg-product-id');
             const amountInput = document.getElementById('wplpg-amount');
+            const currencySelect = document.getElementById('wplpg-currency');
             const expirePreset = document.getElementById('wplpg-expire-preset');
+
+            if (currencySelect) {
+                currencySelect.addEventListener('change', function() {
+                    const selectedCurrency = (this.value || '').toUpperCase();
+                    if (selectedCurrency && zeroDecimalCurrencies.indexOf(selectedCurrency) !== -1) {
+                        amountInput.step = '1';
+                        amountInput.min = '1';
+                    } else {
+                        amountInput.step = '0.01';
+                        amountInput.min = '0.01';
+                    }
+                });
+            }
             const customExpireWrap = document.getElementById('wplpg-custom-expire-wrap');
             const customExpireValue = document.getElementById('wplpg-custom-expire-value');
             const customExpireUnit = document.getElementById('wplpg-custom-expire-unit');
@@ -2725,9 +2829,10 @@ function generate_payment_link_page()
                 }
 
                 const amount = amountInput.value.trim();
+                const currency = currencySelect ? currencySelect.value.trim() : '';
                 const expireSeconds = getExpireSeconds();
                 const hideDetails = hideDetailsCheckbox.checked ? 1 : 0;
-                const skipValidation = (skipValidationCheckbox.checked || hideDetails) ? 1 : 0;
+                const skipValidation = (skipValidationCheckbox.checked || (hideDetails && !(retainBillingCheckbox && retainBillingCheckbox.checked))) ? 1 : 0;
                 const retainProducts = (hideDetails && retainProductsCheckbox && retainProductsCheckbox.checked) ? 1 : 0;
                 const retainBilling = (hideDetails && retainBillingCheckbox && retainBillingCheckbox.checked) ? 1 : 0;
                 const retainHeaderFooter = (hideDetails && retainHeaderFooterCheckbox && retainHeaderFooterCheckbox.checked) ? 1 : 0;
@@ -2753,6 +2858,7 @@ function generate_payment_link_page()
                         return request('wplpg_create_short_link', {
                             product_id: productInput.value,
                             amount: amount,
+                            currency: currency,
                             variation_id: variation.variation_id || 0,
                             attributes: JSON.stringify(
                                 variation.attributes || {}
@@ -2773,6 +2879,7 @@ function generate_payment_link_page()
 
                         const link = response.data.link;
                         const expireText = response.data.expire_text || '';
+                        const currencyLabel = response.data.currency_label || '';
                         const isHide = response.data.hide_details === 1;
                         const isSkip = response.data.skip_validation === 1;
 
@@ -2797,6 +2904,13 @@ function generate_payment_link_page()
                         metaDiv.style.marginTop = '8px';
                         metaDiv.style.fontSize = '13px';
                         metaDiv.style.color = '#50575e';
+
+                        if (currencyLabel) {
+                            const currencyP = document.createElement('p');
+                            currencyP.style.margin = '4px 0';
+                            currencyP.innerHTML = '<strong>结账货币：</strong><span style="color:#1d4ed8;font-weight:600;">' + escapeHtml(currencyLabel) + '</span>';
+                            metaDiv.appendChild(currencyP);
+                        }
 
                         if (expireText) {
                             const expireP = document.createElement('p');
